@@ -117,6 +117,52 @@ func TestSplitPoints_NoSNI(t *testing.T) {
 	}
 }
 
+func TestTransform_SNIUnreadablePerFrame_ButRecoverableByReassembly(t *testing.T) {
+	const sni = "rr1---sn-example.googlevideo.com"
+	pkt := genClientInitial(t, sni)
+
+	// Independent baseline: original DCID + ClientHello via the oracle only.
+	origDCID, origPT, ok := oracleDecrypt(pkt)
+	if !ok {
+		t.Fatal("oracle failed to decrypt the original packet")
+	}
+	origCH := oracleReassemble(origPT)
+	host := []byte(sni)
+	if !bytes.Contains(origCH, host) {
+		t.Fatal("fixture assumption broken: SNI not in original ClientHello")
+	}
+
+	out, ok := Transform(pkt, Options{Count: 2})
+	if !ok || len(out) != 1 {
+		t.Fatalf("transform failed: ok=%v n=%d", ok, len(out))
+	}
+
+	// Decode the TRANSFORMED packet with the INDEPENDENT oracle only.
+	tDCID, tPT, ok2 := oracleDecrypt(out[0])
+	if !ok2 {
+		t.Fatal("transformed packet does not decrypt (invalid re-seal)")
+	}
+	// DCID preserved (Initial keys depend on it).
+	if !bytes.Equal(origDCID, tDCID) {
+		t.Fatal("DCID changed — keys would mismatch the server")
+	}
+	// No single CRYPTO frame in isolation may contain the whole SNI host.
+	frames := oracleCryptoFrames(tPT)
+	if len(frames) < 2 {
+		t.Fatalf("expected the ClientHello carved into >=2 CRYPTO frames, got %d", len(frames))
+	}
+	for _, fr := range frames {
+		if bytes.Contains(fr.payload, host) {
+			t.Fatal("a single frame still contains the whole SNI — DPI would read it")
+		}
+	}
+	// Reassembly recovers the byte-identical original ClientHello.
+	tCH := oracleReassemble(tPT)
+	if !bytes.Equal(tCH, origCH) {
+		t.Fatalf("reassembled ClientHello differs from original (len %d vs %d)", len(tCH), len(origCH))
+	}
+}
+
 // buildNoSNIClientHello constructs a minimal valid ClientHello handshake message
 // with an empty extensions block (no server_name).
 func buildNoSNIClientHello() []byte {

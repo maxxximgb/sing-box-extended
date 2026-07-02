@@ -2,14 +2,176 @@ package quicdesync
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/sniff/internal/qtls"
+
 	quicgo "github.com/quic-go/quic-go"
+	"golang.org/x/crypto/hkdf"
 )
+
+// --- Independent QUIC Initial decryptor (test oracle) --------------------------
+//
+// This is a from-scratch RFC 9001 v1 Initial decryptor written for the tests.
+// It shares NO framing/parsing code with the production Transform/decryptInitial
+// under test; it uses only stdlib crypto (aes, gcm, sha256, hkdf) plus the salt
+// constant. It is the independent oracle that verifies a transformed packet.
+
+func oracleHKDFExpandLabel(secret []byte, label string, length int) []byte {
+	info := []byte{byte(length >> 8), byte(length)}
+	full := "tls13 " + label
+	info = append(info, byte(len(full)))
+	info = append(info, full...)
+	info = append(info, 0x00) // empty context
+	out := make([]byte, length)
+	r := hkdf.Expand(sha256.New, secret, info)
+	if _, err := io.ReadFull(r, out); err != nil {
+		panic(err)
+	}
+	return out
+}
+
+// oracleDecrypt decrypts a QUIC v1 client Initial, returning the DCID and the
+// decrypted frame payload. ok=false on any parse/AEAD failure.
+func oracleDecrypt(p []byte) (dcid []byte, plaintext []byte, ok bool) {
+	if len(p) < 7 || binary.BigEndian.Uint32(p[1:5]) != qtls.Version1 {
+		return nil, nil, false
+	}
+	pos := 5
+	dcidLen := int(p[pos])
+	pos++
+	if pos+dcidLen > len(p) {
+		return nil, nil, false
+	}
+	dcid = append([]byte(nil), p[pos:pos+dcidLen]...)
+	pos += dcidLen
+	scidLen := int(p[pos])
+	pos++
+	pos += scidLen
+	tokenLen, n := readVarintAt(p, pos)
+	if n == 0 {
+		return nil, nil, false
+	}
+	pos += n + int(tokenLen)
+	length, n2 := readVarintAt(p, pos)
+	if n2 == 0 {
+		return nil, nil, false
+	}
+	pos += n2
+	hdrLen := pos
+	if hdrLen+4+16 > len(p) || hdrLen+int(length) > len(p) {
+		return nil, nil, false
+	}
+
+	initialSecret := hkdf.Extract(sha256.New, dcid, qtls.SaltV1)
+	clientSecret := oracleHKDFExpandLabel(initialSecret, "client in", 32)
+	key := oracleHKDFExpandLabel(clientSecret, "quic key", 16)
+	iv := oracleHKDFExpandLabel(clientSecret, "quic iv", 12)
+	hpKey := oracleHKDFExpandLabel(clientSecret, "quic hp", 16)
+
+	hpBlock, err := aes.NewCipher(hpKey)
+	if err != nil {
+		return nil, nil, false
+	}
+	mask := make([]byte, 16)
+	hpBlock.Encrypt(mask, p[hdrLen+4:hdrLen+4+16])
+
+	firstByte := p[0] ^ (mask[0] & 0x0f)
+	pnLen := int(firstByte&0x03) + 1
+	extHdr := hdrLen + pnLen
+	aad := make([]byte, extHdr)
+	copy(aad, p[:extHdr])
+	aad[0] = firstByte
+	var pn uint64
+	for i := 0; i < pnLen; i++ {
+		b := p[hdrLen+i] ^ mask[1+i]
+		aad[hdrLen+i] = b
+		pn = pn<<8 | uint64(b)
+	}
+
+	ct := p[extHdr : hdrLen+int(length)]
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, nil, false
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, nil, false
+	}
+	nonce := make([]byte, 12)
+	copy(nonce, iv)
+	var pnb [8]byte
+	binary.BigEndian.PutUint64(pnb[:], pn)
+	for i := 0; i < 8; i++ {
+		nonce[4+i] ^= pnb[i]
+	}
+	pt, err := gcm.Open(nil, nonce, ct, aad)
+	if err != nil {
+		return dcid, nil, false
+	}
+	return dcid, pt, true
+}
+
+// oracleFrag is a decoded CRYPTO frame (independent test type).
+type oracleFrag struct {
+	offset  int
+	payload []byte
+}
+
+// oracleCryptoFrames walks a decrypted payload and returns each CRYPTO frame's
+// (offset, payload). Independent of production framing code.
+func oracleCryptoFrames(pt []byte) []oracleFrag {
+	var out []oracleFrag
+	i := 0
+	for i < len(pt) {
+		ft := pt[i]
+		i++
+		switch ft {
+		case 0x00, 0x01: // PADDING, PING
+			continue
+		case 0x06: // CRYPTO
+			off, n1 := readVarintAt(pt, i)
+			i += n1
+			ln, n2 := readVarintAt(pt, i)
+			i += n2
+			if i+int(ln) > len(pt) {
+				return out
+			}
+			out = append(out, oracleFrag{int(off), append([]byte(nil), pt[i:i+int(ln)]...)})
+			i += int(ln)
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+// oracleReassemble concatenates CRYPTO frames by offset into the ClientHello.
+func oracleReassemble(pt []byte) []byte {
+	frags := oracleCryptoFrames(pt)
+	var out []byte
+	idx := 0
+	for progress := true; progress; {
+		progress = false
+		for _, f := range frags {
+			if f.offset == idx {
+				out = append(out, f.payload...)
+				idx += len(f.payload)
+				progress = true
+				break
+			}
+		}
+	}
+	return out
+}
 
 // capturingConn records the first datagram written and drops the rest.
 // Used to extract a genuine client QUIC Initial produced by quic-go, so the
@@ -168,21 +330,6 @@ func dcidOf(p []byte) []byte {
 }
 
 var _ = binary.BigEndian
-
-// appendVarint encodes v as a minimal-width QUIC varint and appends it to b.
-func appendVarint(b []byte, v uint64) []byte {
-	switch {
-	case v <= 63:
-		return append(b, byte(v))
-	case v <= 16383:
-		return append(b, byte(v>>8)|0x40, byte(v))
-	case v <= 1073741823:
-		return append(b, byte(v>>24)|0x80, byte(v>>16), byte(v>>8), byte(v))
-	default:
-		return append(b, byte(v>>56)|0xc0, byte(v>>48), byte(v>>40), byte(v>>32),
-			byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
-	}
-}
 
 // buildCryptoFrame emits a CRYPTO frame (type 0x06) for the given offset+payload.
 func buildCryptoFrame(offset uint64, payload []byte) []byte {

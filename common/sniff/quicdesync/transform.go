@@ -30,6 +30,122 @@ func IsQUICInitial(p []byte) bool {
 	}
 }
 
+// Options controls how a QUIC Initial's ClientHello is re-framed.
+type Options struct {
+	// Count is the number of CRYPTO frames to carve the ClientHello into
+	// (default 2 when <2). Split points fall inside the SNI host_name value.
+	Count int
+	// Reorder emits the CRYPTO frames in reverse wire order (offsets are
+	// preserved, so the server still reassembles correctly). Some DPI reads
+	// only the first frame in wire order.
+	Reorder bool
+}
+
+// Transform re-frames the ClientHello of a QUIC Initial into Count CRYPTO frames
+// split inside the SNI host_name value, re-seals it with the public Initial keys,
+// and returns the rewritten datagram(s). v1 is single-datagram: on success it
+// returns a slice of length 1. ok=false means "not transformed" — the caller
+// MUST forward the original datagram p unchanged (fail-open). It never mutates p.
+func Transform(p []byte, opts Options) ([][]byte, bool) {
+	if !IsQUICInitial(p) {
+		return nil, false
+	}
+	hdr, plaintext, ok := decryptInitial(p)
+	if !ok {
+		return nil, false
+	}
+	ch, contiguous := reassembleClientHello(plaintext)
+	if !contiguous {
+		return nil, false // already split across datagrams -> pass through
+	}
+	pts, ok := splitPoints(ch, opts.Count)
+	if !ok {
+		return nil, false
+	}
+
+	// Build the CRYPTO frames carrying the SAME ch bytes at the split boundaries.
+	boundaries := make([]int, 0, len(pts)+2)
+	boundaries = append(boundaries, 0)
+	boundaries = append(boundaries, pts...)
+	boundaries = append(boundaries, len(ch))
+	frames := make([][]byte, 0, len(boundaries)-1)
+	for i := 0; i+1 < len(boundaries); i++ {
+		off := boundaries[i]
+		seg := ch[off:boundaries[i+1]]
+		fr := []byte{0x06} // CRYPTO
+		fr = appendVarint(fr, uint64(off))
+		fr = appendVarint(fr, uint64(len(seg)))
+		fr = append(fr, seg...)
+		frames = append(frames, fr)
+	}
+	if opts.Reorder {
+		for i, j := 0, len(frames)-1; i < j; i, j = i+1, j-1 {
+			frames[i], frames[j] = frames[j], frames[i]
+		}
+	}
+
+	// Assemble the new plaintext: frames + PADDING to the original length so the
+	// ciphertext length (hence the Length varint and pnOffset) is unchanged.
+	framesLen := 0
+	for _, fr := range frames {
+		framesLen += len(fr)
+	}
+	if framesLen > len(plaintext) {
+		return nil, false // no room to preserve length -> fail open
+	}
+	newPlaintext := make([]byte, len(plaintext))
+	pos := 0
+	for _, fr := range frames {
+		pos += copy(newPlaintext[pos:], fr)
+	}
+	// remainder stays zero-filled == PADDING frames.
+
+	// Re-seal with the same key/iv/pn; AAD is the unprotected header.
+	extHdrLen := hdr.pnOffset + hdr.pnLen
+	aead := qtls.AEADAESGCMTLS13(hdr.key, hdr.iv)
+	nonce := make([]byte, 8)
+	binary.BigEndian.PutUint64(nonce, hdr.pn)
+	newCiphertext := aead.Seal(nil, nonce, newPlaintext, hdr.aad)
+	if extHdrLen+len(newCiphertext) != hdr.packetEnd {
+		return nil, false // length drift -> fail open (should not happen)
+	}
+
+	// Compose the datagram: unprotected header + new ciphertext + coalesced tail.
+	out := make([]byte, 0, len(p))
+	out = append(out, hdr.aad...) // p[:extHdrLen], unprotected first byte + PN
+	out = append(out, newCiphertext...)
+	out = append(out, p[hdr.packetEnd:]...)
+
+	// Re-apply header protection with a fresh sample from the NEW ciphertext.
+	block, err := aes.NewCipher(hdr.hp)
+	if err != nil {
+		return nil, false
+	}
+	sample := out[hdr.pnOffset+4 : hdr.pnOffset+4+16]
+	mask := make([]byte, aes.BlockSize)
+	block.Encrypt(mask, sample)
+	out[0] ^= mask[0] & 0x0f
+	for i := 0; i < hdr.pnLen; i++ {
+		out[hdr.pnOffset+i] ^= mask[1+i]
+	}
+	return [][]byte{out}, true
+}
+
+// appendVarint encodes v as a minimal-width QUIC varint and appends it to b.
+func appendVarint(b []byte, v uint64) []byte {
+	switch {
+	case v <= 63:
+		return append(b, byte(v))
+	case v <= 16383:
+		return append(b, byte(v>>8)|0x40, byte(v))
+	case v <= 1073741823:
+		return append(b, byte(v>>24)|0x80, byte(v>>16), byte(v>>8), byte(v))
+	default:
+		return append(b, byte(v>>56)|0xc0, byte(v>>48), byte(v>>40), byte(v>>32),
+			byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+}
+
 // initialHeader records everything needed to re-seal an Initial symmetrically:
 // the derived key material, the packet number, and the exact byte layout of the
 // long header so re-encryption reproduces the same wire framing.
