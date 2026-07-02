@@ -30,6 +30,10 @@ func IsQUICInitial(p []byte) bool {
 	}
 }
 
+// minInitialDatagram is the RFC 9000 §14.1 minimum size of a datagram carrying a
+// client Initial. Shorter datagrams cannot be genuine client Initials -> fail open.
+const minInitialDatagram = 1200
+
 // Options controls how a QUIC Initial's ClientHello is re-framed.
 type Options struct {
 	// Count is the number of CRYPTO frames to carve the ClientHello into
@@ -48,6 +52,11 @@ type Options struct {
 // MUST forward the original datagram p unchanged (fail-open). It never mutates p.
 func Transform(p []byte, opts Options) ([][]byte, bool) {
 	if !IsQUICInitial(p) {
+		return nil, false
+	}
+	// A genuine QUIC client Initial is always padded to at least 1200 bytes
+	// (RFC 9000 §14.1). Anything shorter is anomalous — fail open.
+	if len(p) < minInitialDatagram {
 		return nil, false
 	}
 	hdr, plaintext, ok := decryptInitial(p)
