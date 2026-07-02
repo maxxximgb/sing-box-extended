@@ -20,3 +20,17 @@ func TestIsQUICInitial(t *testing.T) {
 		t.Fatal("too-short packet misdetected")
 	}
 }
+
+func TestDecryptInitial_RecoversCryptoFrame(t *testing.T) {
+	pkt := genClientInitial(t, "rr1---sn-example.googlevideo.com")
+	hdr, plaintext, ok := decryptInitial(pkt)
+	if !ok {
+		t.Fatal("decrypt failed on a real client Initial")
+	}
+	if len(hdr.dcid) == 0 {
+		t.Fatal("DCID not parsed")
+	}
+	if !containsFrameType(plaintext, 0x06) { // CRYPTO
+		t.Fatal("no CRYPTO frame in decrypted payload")
+	}
+}

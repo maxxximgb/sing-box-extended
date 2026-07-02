@@ -1,9 +1,13 @@
 package quicdesync
 
 import (
+	"crypto"
+	"crypto/aes"
 	"encoding/binary"
 
 	"github.com/sagernet/sing-box/common/sniff/internal/qtls"
+
+	"golang.org/x/crypto/hkdf"
 )
 
 // IsQUICInitial reports whether p begins with a QUIC long-header Initial packet
@@ -24,4 +28,191 @@ func IsQUICInitial(p []byte) bool {
 	default:
 		return false // unknown/GREASE version -> pass through
 	}
+}
+
+// initialHeader records everything needed to re-seal an Initial symmetrically:
+// the derived key material, the packet number, and the exact byte layout of the
+// long header so re-encryption reproduces the same wire framing.
+type initialHeader struct {
+	version uint32
+	dcid    []byte
+
+	// aad is the unprotected header (first byte + ... + unprotected PN bytes),
+	// i.e. packet[:extHdrLen]. It is the AEAD additional-data and the immutable
+	// prefix of the re-sealed packet.
+	aad []byte
+
+	pnOffset int    // offset of the packet-number field within the datagram (== hdrLen)
+	pnLen    int    // 1..4
+	pn       uint64 // decoded (truncated) packet number, used verbatim as the nonce
+
+	// packetEnd is the offset one past this Initial's ciphertext+tag within the
+	// datagram (== hdrLen + Length). Bytes at [packetEnd:] are coalesced
+	// packets that must be appended verbatim.
+	packetEnd int
+
+	lengthVarintOffset int // offset of the Length varint field
+	lengthVarintLen    int // encoded width of the Length varint (1,2,4,8)
+
+	key []byte
+	iv  []byte
+	hp  []byte
+}
+
+// decryptInitial parses and decrypts a QUIC long-header Initial using the public
+// Initial keys (derived from the DCID). It mirrors common/sniff/quic.go's recipe
+// but preserves the header field byte-ranges so re-encryption is symmetric.
+// ok=false -> the caller must fail open (forward the original datagram).
+func decryptInitial(p []byte) (hdr initialHeader, plaintext []byte, ok bool) {
+	if len(p) < 5 || p[0]&0x80 == 0 {
+		return
+	}
+	version := binary.BigEndian.Uint32(p[1:5])
+	switch version {
+	case qtls.Version1:
+		if p[0]&0x30 != 0x00 {
+			return
+		}
+	case qtls.Version2:
+		if p[0]&0x30 != 0x10 {
+			return
+		}
+	default:
+		return
+	}
+
+	// Parse the long header: version(4), DCID(len+bytes), SCID(len+bytes),
+	// token(varint len + bytes), Length(varint), then the packet number.
+	pos := 5
+	if pos >= len(p) {
+		return
+	}
+	dcidLen := int(p[pos])
+	pos++
+	if dcidLen == 0 || dcidLen > 20 || pos+dcidLen > len(p) {
+		return
+	}
+	dcid := p[pos : pos+dcidLen]
+	pos += dcidLen
+	if pos >= len(p) {
+		return
+	}
+	scidLen := int(p[pos])
+	pos++
+	if scidLen > 20 || pos+scidLen > len(p) {
+		return
+	}
+	pos += scidLen
+
+	tokenLen, n := readVarint(p, pos)
+	if n == 0 {
+		return
+	}
+	pos += n
+	if pos+int(tokenLen) > len(p) {
+		return
+	}
+	pos += int(tokenLen)
+
+	lengthVarintOffset := pos
+	length, ln := readVarint(p, pos)
+	if ln == 0 {
+		return
+	}
+	pos += ln
+	hdrLen := pos // == pnOffset; start of the packet-number field
+	if hdrLen+int(length) > len(p) {
+		return
+	}
+	// Need at least 4 (max PN) + 16 (HP sample) bytes after pnOffset.
+	if hdrLen+4+16 > len(p) {
+		return
+	}
+
+	// Derive Initial secrets from the DCID.
+	var salt []byte
+	var keyLabel, ivLabel, hpLabel string
+	switch version {
+	case qtls.Version2:
+		salt = qtls.SaltV2
+		keyLabel, ivLabel, hpLabel = qtls.HKDFLabelKeyV2, qtls.HKDFLabelIVV2, qtls.HKDFLabelHeaderProtectionV2
+	default:
+		salt = qtls.SaltV1
+		keyLabel, ivLabel, hpLabel = qtls.HKDFLabelKeyV1, qtls.HKDFLabelIVV1, qtls.HKDFLabelHeaderProtectionV1
+	}
+	initialSecret := hkdf.Extract(crypto.SHA256.New, dcid, salt)
+	clientSecret := qtls.HKDFExpandLabel(crypto.SHA256, initialSecret, []byte{}, "client in", crypto.SHA256.Size())
+	key := qtls.HKDFExpandLabel(crypto.SHA256, clientSecret, []byte{}, keyLabel, 16)
+	iv := qtls.HKDFExpandLabel(crypto.SHA256, clientSecret, []byte{}, ivLabel, 12)
+	hpKey := qtls.HKDFExpandLabel(crypto.SHA256, clientSecret, []byte{}, hpLabel, 16)
+
+	// Remove header protection. Sample starts 4 bytes past pnOffset.
+	block, err := aes.NewCipher(hpKey)
+	if err != nil {
+		return
+	}
+	sample := p[hdrLen+4 : hdrLen+4+16]
+	mask := make([]byte, aes.BlockSize)
+	block.Encrypt(mask, sample)
+
+	firstByte := p[0] ^ (mask[0] & 0x0f)
+	pnLen := int(firstByte&0x03) + 1
+	if hdrLen+pnLen > hdrLen+int(length) {
+		return
+	}
+	extHdrLen := hdrLen + pnLen
+
+	// Build the unprotected header (AAD) = first byte + header body + unprotected PN.
+	aad := make([]byte, extHdrLen)
+	copy(aad, p[:extHdrLen])
+	aad[0] = firstByte
+	var pn uint64
+	for i := 0; i < pnLen; i++ {
+		unmasked := p[hdrLen+i] ^ mask[1+i]
+		aad[hdrLen+i] = unmasked
+		pn = pn<<8 | uint64(unmasked)
+	}
+
+	// Ciphertext (payload + 16-byte tag) spans [extHdrLen : hdrLen+length].
+	ciphertext := p[extHdrLen : hdrLen+int(length)]
+	aead := qtls.AEADAESGCMTLS13(key, iv)
+	nonce := make([]byte, 8)
+	binary.BigEndian.PutUint64(nonce, pn)
+	pt, err := aead.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return
+	}
+
+	hdr = initialHeader{
+		version:            version,
+		dcid:               append([]byte(nil), dcid...),
+		aad:                aad,
+		pnOffset:           hdrLen,
+		pnLen:              pnLen,
+		pn:                 pn,
+		packetEnd:          hdrLen + int(length),
+		lengthVarintOffset: lengthVarintOffset,
+		lengthVarintLen:    ln,
+		key:                key,
+		iv:                 iv,
+		hp:                 hpKey,
+	}
+	return hdr, pt, true
+}
+
+// readVarint decodes a QUIC variable-length integer at offset i, returning the
+// value and the number of bytes consumed (0 on overrun).
+func readVarint(b []byte, i int) (uint64, int) {
+	if i < 0 || i >= len(b) {
+		return 0, 0
+	}
+	l := 1 << (b[i] >> 6)
+	if i+l > len(b) {
+		return 0, 0
+	}
+	v := uint64(b[i] & 0x3f)
+	for k := 1; k < l; k++ {
+		v = v<<8 | uint64(b[i+k])
+	}
+	return v, l
 }
