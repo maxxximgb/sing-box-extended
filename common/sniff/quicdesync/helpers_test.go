@@ -64,6 +64,13 @@ func genClientInitial(t *testing.T, sni string) []byte {
 		ServerName: sni,
 		NextProtos: []string{"h3"},
 		MinVersion: tls.VersionTLS13,
+		// Force classical X25519 (no ML-KEM). The default X25519MLKEM768 key
+		// share balloons the ClientHello past 1200 bytes, so quic-go spreads it
+		// across two Initial datagrams (non-contiguous from offset 0 in the first
+		// datagram) -> that is the Kyber pass-through case, not a single-datagram
+		// fixture. Restricting the curve keeps the ClientHello in one datagram
+		// with a single contiguous CRYPTO frame.
+		CurvePreferences: []tls.CurveID{tls.X25519},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

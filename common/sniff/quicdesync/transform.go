@@ -275,6 +275,117 @@ func collectCryptoFragments(plaintext []byte) ([]cryptoFragment, bool) {
 	return frags, true
 }
 
+// splitPoints returns count-1 byte offsets INTO the CRYPTO stream (i.e. into the
+// reassembled ClientHello bytes) that fall strictly inside the SNI host_name
+// value, so that re-framing at these points leaves no single CRYPTO frame
+// holding the whole SNI. count<2 defaults to 2. ok=false (caller fails open) if
+// the SNI host cannot be located or is too short to split.
+func splitPoints(ch []byte, count int) ([]int, bool) {
+	if count < 2 {
+		count = 2
+	}
+	hostStart, hostEnd, ok := locateSNIHost(ch)
+	if !ok {
+		return nil, false
+	}
+	hostLen := hostEnd - hostStart
+	if hostLen < 2 {
+		return nil, false // cannot place an interior split point
+	}
+	interior := count - 1
+	if interior > hostLen-1 {
+		interior = hostLen - 1 // at most one boundary between each pair of host bytes
+	}
+	out := make([]int, 0, interior)
+	for k := 1; k <= interior; k++ {
+		p := hostStart + (hostLen*k)/(interior+1)
+		if p <= hostStart {
+			p = hostStart + 1
+		}
+		if p >= hostEnd {
+			p = hostEnd - 1
+		}
+		if len(out) > 0 && p <= out[len(out)-1] {
+			p = out[len(out)-1] + 1
+		}
+		if p >= hostEnd {
+			break
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// locateSNIHost parses a TLS ClientHello handshake message (as carried raw in a
+// QUIC CRYPTO stream, with no TLS record header) and returns the [start,end)
+// byte range of the server_name host_name value within ch. ok=false if there is
+// no such extension or the message is malformed.
+func locateSNIHost(ch []byte) (start, end int, ok bool) {
+	if len(ch) < 4 || ch[0] != 0x01 { // handshake type client_hello
+		return 0, 0, false
+	}
+	p := 4              // skip handshake type(1) + length(3)
+	p += 2 + 32         // client_version(2) + random(32)
+	if p+1 > len(ch) {  // session_id length
+		return 0, 0, false
+	}
+	p += 1 + int(ch[p]) // session_id
+	if p+2 > len(ch) {  // cipher_suites length
+		return 0, 0, false
+	}
+	csLen := int(ch[p])<<8 | int(ch[p+1])
+	p += 2 + csLen
+	if p+1 > len(ch) { // compression_methods length
+		return 0, 0, false
+	}
+	p += 1 + int(ch[p])
+	if p+2 > len(ch) { // extensions total length
+		return 0, 0, false
+	}
+	extEnd := p + 2 + (int(ch[p])<<8 | int(ch[p+1]))
+	p += 2
+	if extEnd > len(ch) {
+		return 0, 0, false
+	}
+	for p+4 <= extEnd {
+		etype := int(ch[p])<<8 | int(ch[p+1])
+		elen := int(ch[p+2])<<8 | int(ch[p+3])
+		p += 4
+		if p+elen > extEnd {
+			return 0, 0, false
+		}
+		if etype == 0x0000 { // server_name
+			q := p
+			if q+2 > p+elen {
+				return 0, 0, false
+			}
+			listEnd := q + 2 + (int(ch[q])<<8 | int(ch[q+1]))
+			q += 2
+			if listEnd > p+elen {
+				return 0, 0, false
+			}
+			for q+3 <= listEnd {
+				nameType := ch[q]
+				nameLen := int(ch[q+1])<<8 | int(ch[q+2])
+				q += 3
+				if q+nameLen > listEnd {
+					return 0, 0, false
+				}
+				if nameType == 0x00 { // host_name
+					return q, q + nameLen, true
+				}
+				q += nameLen
+			}
+			return 0, 0, false
+		}
+		p += elen
+	}
+	return 0, 0, false
+}
+
 // readVarint decodes a QUIC variable-length integer at offset i, returning the
 // value and the number of bytes consumed (0 on overrun).
 func readVarint(b []byte, i int) (uint64, int) {
