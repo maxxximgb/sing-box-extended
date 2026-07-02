@@ -200,6 +200,81 @@ func decryptInitial(p []byte) (hdr initialHeader, plaintext []byte, ok bool) {
 	return hdr, pt, true
 }
 
+// cryptoFragment is one CRYPTO frame's contribution to the ClientHello stream.
+type cryptoFragment struct {
+	offset  uint64
+	length  uint64
+	payload []byte
+}
+
+// reassembleClientHello walks the CRYPTO/PADDING/PING frames of a decrypted
+// Initial payload and concatenates the CRYPTO payloads by offset. It returns the
+// reassembled ClientHello bytes and contiguousFromZero=true only when the CRYPTO
+// stream is a single gap-free run starting at offset 0. When the ClientHello was
+// already split across datagrams (e.g. Chrome-124 Kyber), the run is not
+// contiguous-from-zero and the caller passes the datagram through untouched.
+func reassembleClientHello(plaintext []byte) (ch []byte, contiguousFromZero bool) {
+	frags, ok := collectCryptoFragments(plaintext)
+	if !ok || len(frags) == 0 {
+		return nil, false
+	}
+	var out []byte
+	var idx uint64
+	remaining := len(frags)
+	for remaining > 0 {
+		found := false
+		for _, f := range frags {
+			if f.offset == idx {
+				out = append(out, f.payload...)
+				idx = f.offset + f.length
+				remaining--
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, false // gap or non-contiguous-from-zero
+		}
+	}
+	return out, true
+}
+
+// collectCryptoFragments extracts every CRYPTO frame from a decrypted Initial
+// payload, skipping PADDING and PING. Any other frame type -> ok=false (the
+// caller then fails open), because we cannot safely skip a frame of unknown
+// length.
+func collectCryptoFragments(plaintext []byte) ([]cryptoFragment, bool) {
+	var frags []cryptoFragment
+	i := 0
+	for i < len(plaintext) {
+		ft := plaintext[i]
+		i++
+		switch ft {
+		case 0x00, 0x01: // PADDING, PING
+			continue
+		case 0x06: // CRYPTO
+			off, n1 := readVarint(plaintext, i)
+			if n1 == 0 {
+				return nil, false
+			}
+			i += n1
+			ln, n2 := readVarint(plaintext, i)
+			if n2 == 0 {
+				return nil, false
+			}
+			i += n2
+			if i+int(ln) > len(plaintext) {
+				return nil, false
+			}
+			frags = append(frags, cryptoFragment{off, ln, plaintext[i : i+int(ln)]})
+			i += int(ln)
+		default:
+			return nil, false
+		}
+	}
+	return frags, true
+}
+
 // readVarint decodes a QUIC variable-length integer at offset i, returning the
 // value and the number of bytes consumed (0 on overrun).
 func readVarint(b []byte, i int) (uint64, int) {

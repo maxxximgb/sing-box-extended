@@ -161,3 +161,26 @@ func dcidOf(p []byte) []byte {
 }
 
 var _ = binary.BigEndian
+
+// appendVarint encodes v as a minimal-width QUIC varint and appends it to b.
+func appendVarint(b []byte, v uint64) []byte {
+	switch {
+	case v <= 63:
+		return append(b, byte(v))
+	case v <= 16383:
+		return append(b, byte(v>>8)|0x40, byte(v))
+	case v <= 1073741823:
+		return append(b, byte(v>>24)|0x80, byte(v>>16), byte(v>>8), byte(v))
+	default:
+		return append(b, byte(v>>56)|0xc0, byte(v>>48), byte(v>>40), byte(v>>32),
+			byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+}
+
+// buildCryptoFrame emits a CRYPTO frame (type 0x06) for the given offset+payload.
+func buildCryptoFrame(offset uint64, payload []byte) []byte {
+	b := []byte{0x06}
+	b = appendVarint(b, offset)
+	b = appendVarint(b, uint64(len(payload)))
+	return append(b, payload...)
+}

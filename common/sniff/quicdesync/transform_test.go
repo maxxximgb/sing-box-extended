@@ -1,6 +1,9 @@
 package quicdesync
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestIsQUICInitial(t *testing.T) {
 	// v1 long header, Initial type (first byte 0xC0..0xCF), version 00000001
@@ -32,5 +35,44 @@ func TestDecryptInitial_RecoversCryptoFrame(t *testing.T) {
 	}
 	if !containsFrameType(plaintext, 0x06) { // CRYPTO
 		t.Fatal("no CRYPTO frame in decrypted payload")
+	}
+}
+
+func TestReassembleClientHello_SingleFrame(t *testing.T) {
+	ch := []byte("hello-clienthello-bytes")
+	pt := buildCryptoFrame(0, ch)
+	pt = append(pt, 0x00, 0x00) // trailing PADDING
+	got, contiguous := reassembleClientHello(pt)
+	if !contiguous {
+		t.Fatal("single frame at offset 0 should be contiguous")
+	}
+	if !bytes.Equal(got, ch) {
+		t.Fatalf("bytes not preserved: got %q want %q", got, ch)
+	}
+}
+
+func TestReassembleClientHello_TwoFrames(t *testing.T) {
+	a := []byte("AAAAAAAA")
+	b := []byte("BBBBBB")
+	pt := buildCryptoFrame(0, a)
+	pt = append(pt, buildCryptoFrame(uint64(len(a)), b)...)
+	got, contiguous := reassembleClientHello(pt)
+	if !contiguous {
+		t.Fatal("two contiguous frames should reassemble contiguous")
+	}
+	if !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
+		t.Fatalf("reassembly wrong: got %q", got)
+	}
+}
+
+func TestReassembleClientHello_Gap(t *testing.T) {
+	a := []byte("AAAAAAAA")
+	b := []byte("BBBBBB")
+	pt := buildCryptoFrame(0, a)
+	// offset jumps past end of a by 10 -> gap
+	pt = append(pt, buildCryptoFrame(uint64(len(a)+10), b)...)
+	_, contiguous := reassembleClientHello(pt)
+	if contiguous {
+		t.Fatal("a gap must yield contiguousFromZero=false")
 	}
 }
