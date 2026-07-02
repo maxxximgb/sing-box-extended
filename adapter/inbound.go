@@ -74,6 +74,9 @@ type InboundContext struct {
 	TLSFragment               bool
 	TLSFragmentFallbackDelay  time.Duration
 	TLSRecordFragment         bool
+	QuicFragment              bool
+	QuicFragmentCount         int
+	QuicFragmentReorder       bool
 
 	NetworkStrategy     *C.NetworkStrategy
 	NetworkType         []C.InterfaceType

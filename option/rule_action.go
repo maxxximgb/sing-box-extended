@@ -170,6 +170,10 @@ type RawRouteOptionsActionOptions struct {
 	TLSFragment              bool               `json:"tls_fragment,omitempty"`
 	TLSFragmentFallbackDelay badoption.Duration `json:"tls_fragment_fallback_delay,omitempty"`
 	TLSRecordFragment        bool               `json:"tls_record_fragment,omitempty"`
+
+	QuicFragment        bool `json:"quic_fragment,omitempty"`
+	QuicFragmentCount   int  `json:"quic_fragment_count,omitempty"`
+	QuicFragmentReorder bool `json:"quic_fragment_reorder,omitempty"`
 }
 
 type RouteOptionsActionOptions RawRouteOptionsActionOptions

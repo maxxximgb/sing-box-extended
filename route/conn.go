@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
+	"github.com/sagernet/sing-box/common/sniff/quicdesync"
 	tf "github.com/sagernet/sing-box/common/tlsfragment"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
@@ -251,6 +252,12 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 	}
 	if udpTimeout > 0 {
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
+	}
+	if metadata.QuicFragment && metadata.Destination.Port == 443 {
+		remotePacketConn = quicdesync.NewPacketConn(remotePacketConn, quicdesync.Options{
+			Count:   metadata.QuicFragmentCount,
+			Reorder: metadata.QuicFragmentReorder,
+		})
 	}
 	destination := bufio.NewPacketConn(remotePacketConn)
 	var done atomic.Bool

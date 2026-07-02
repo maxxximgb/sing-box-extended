@@ -47,6 +47,9 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 				TLSFragment:               action.RouteOptions.TLSFragment,
 				TLSFragmentFallbackDelay:  time.Duration(action.RouteOptions.TLSFragmentFallbackDelay),
 				TLSRecordFragment:         action.RouteOptions.TLSRecordFragment,
+				QuicFragment:              action.RouteOptions.QuicFragment,
+				QuicFragmentCount:         action.RouteOptions.QuicFragmentCount,
+				QuicFragmentReorder:       action.RouteOptions.QuicFragmentReorder,
 			},
 		}, nil
 	case C.RuleActionTypeRouteOptions:
@@ -61,6 +64,9 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 			TLSFragment:               action.RouteOptionsOptions.TLSFragment,
 			TLSFragmentFallbackDelay:  time.Duration(action.RouteOptionsOptions.TLSFragmentFallbackDelay),
 			TLSRecordFragment:         action.RouteOptionsOptions.TLSRecordFragment,
+			QuicFragment:              action.RouteOptionsOptions.QuicFragment,
+			QuicFragmentCount:         action.RouteOptionsOptions.QuicFragmentCount,
+			QuicFragmentReorder:       action.RouteOptionsOptions.QuicFragmentReorder,
 		}, nil
 	case C.RuleActionTypeBypass:
 		return &RuleActionBypass{
@@ -75,6 +81,9 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 				TLSFragment:               action.BypassOptions.TLSFragment,
 				TLSFragmentFallbackDelay:  time.Duration(action.BypassOptions.TLSFragmentFallbackDelay),
 				TLSRecordFragment:         action.BypassOptions.TLSRecordFragment,
+				QuicFragment:              action.BypassOptions.QuicFragment,
+				QuicFragmentCount:         action.BypassOptions.QuicFragmentCount,
+				QuicFragmentReorder:       action.BypassOptions.QuicFragmentReorder,
 			},
 		}, nil
 	case C.RuleActionTypeDirect:
@@ -212,6 +221,9 @@ type RuleActionRouteOptions struct {
 	TLSFragment               bool
 	TLSFragmentFallbackDelay  time.Duration
 	TLSRecordFragment         bool
+	QuicFragment              bool
+	QuicFragmentCount         int
+	QuicFragmentReorder       bool
 }
 
 func (r *RuleActionRouteOptions) Type() string {

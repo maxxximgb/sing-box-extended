@@ -530,6 +530,11 @@ match:
 			if routeOptions.TLSRecordFragment {
 				metadata.TLSRecordFragment = true
 			}
+			if routeOptions.QuicFragment {
+				metadata.QuicFragment = true
+				metadata.QuicFragmentCount = routeOptions.QuicFragmentCount
+				metadata.QuicFragmentReorder = routeOptions.QuicFragmentReorder
+			}
 		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:
