@@ -77,6 +77,10 @@ type InboundContext struct {
 	QuicFragment              bool
 	QuicFragmentCount         int
 	QuicFragmentReorder       bool
+	QuicFake                  bool
+	QuicFakeSNI               string
+	QuicFakeTTL               int
+	QuicFakeCount             int
 
 	NetworkStrategy     *C.NetworkStrategy
 	NetworkType         []C.InterfaceType

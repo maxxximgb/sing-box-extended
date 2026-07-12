@@ -174,6 +174,11 @@ type RawRouteOptionsActionOptions struct {
 	QuicFragment        bool `json:"quic_fragment,omitempty"`
 	QuicFragmentCount   int  `json:"quic_fragment_count,omitempty"`
 	QuicFragmentReorder bool `json:"quic_fragment_reorder,omitempty"`
+
+	QuicFake      bool   `json:"quic_fake,omitempty"`
+	QuicFakeSNI   string `json:"quic_fake_sni,omitempty"`
+	QuicFakeTTL   int    `json:"quic_fake_ttl,omitempty"`
+	QuicFakeCount int    `json:"quic_fake_count,omitempty"`
 }
 
 type RouteOptionsActionOptions RawRouteOptionsActionOptions
@@ -188,6 +193,9 @@ func (r *RouteOptionsActionOptions) UnmarshalJSON(data []byte) error {
 	}
 	if r.TLSFragment && r.TLSRecordFragment {
 		return E.New("`tls_fragment` and `tls_record_fragment` are mutually exclusive")
+	}
+	if r.QuicFake && r.QuicFragment {
+		return E.New("`quic_fake` and `quic_fragment` are mutually exclusive")
 	}
 	return nil
 }

@@ -259,6 +259,13 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			Reorder: metadata.QuicFragmentReorder,
 		})
 	}
+	if metadata.QuicFake && metadata.Destination.Port == 443 {
+		remotePacketConn = quicdesync.NewFakePacketConn(remotePacketConn, quicdesync.FakeOptions{
+			Count: metadata.QuicFakeCount,
+			SNI:   metadata.QuicFakeSNI,
+			TTL:   metadata.QuicFakeTTL,
+		})
+	}
 	destination := bufio.NewPacketConn(remotePacketConn)
 	var done atomic.Bool
 	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)

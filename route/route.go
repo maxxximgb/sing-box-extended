@@ -535,6 +535,12 @@ match:
 				metadata.QuicFragmentCount = routeOptions.QuicFragmentCount
 				metadata.QuicFragmentReorder = routeOptions.QuicFragmentReorder
 			}
+			if routeOptions.QuicFake {
+				metadata.QuicFake = true
+				metadata.QuicFakeSNI = routeOptions.QuicFakeSNI
+				metadata.QuicFakeTTL = routeOptions.QuicFakeTTL
+				metadata.QuicFakeCount = routeOptions.QuicFakeCount
+			}
 		}
 		switch action := currentRule.Action().(type) {
 		case *R.RuleActionSniff:

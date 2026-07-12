@@ -109,23 +109,38 @@ func Transform(p []byte, opts Options) ([][]byte, bool) {
 	}
 	// remainder stays zero-filled == PADDING frames.
 
-	// Re-seal with the same key/iv/pn; AAD is the unprotected header.
+	// Re-seal with the same key/iv/pn, then append the coalesced tail verbatim.
+	sealed, ok := sealInitial(hdr, newPlaintext)
+	if !ok {
+		return nil, false // length drift -> fail open (should not happen)
+	}
+	out := make([]byte, 0, len(p))
+	out = append(out, sealed...)
+	out = append(out, p[hdr.packetEnd:]...)
+	return [][]byte{out}, true
+}
+
+// sealInitial encrypts newPlaintext under hdr's Initial keys and returns the
+// on-wire bytes of this single packet: the unprotected header (hdr.aad) followed
+// by the AEAD ciphertext, with QUIC header protection applied. The caller appends
+// any coalesced tail after the returned slice. It is the symmetric partner of
+// decryptInitial, shared by Transform (re-frame path) and BuildFakeInitial (decoy
+// path). ok=false only on an internal length drift, which never happens for a
+// correctly built header.
+func sealInitial(hdr initialHeader, newPlaintext []byte) ([]byte, bool) {
 	extHdrLen := hdr.pnOffset + hdr.pnLen
 	aead := qtls.AEADAESGCMTLS13(hdr.key, hdr.iv)
 	nonce := make([]byte, 8)
 	binary.BigEndian.PutUint64(nonce, hdr.pn)
-	newCiphertext := aead.Seal(nil, nonce, newPlaintext, hdr.aad)
-	if extHdrLen+len(newCiphertext) != hdr.packetEnd {
-		return nil, false // length drift -> fail open (should not happen)
+	ciphertext := aead.Seal(nil, nonce, newPlaintext, hdr.aad)
+	if extHdrLen+len(ciphertext) != hdr.packetEnd {
+		return nil, false
 	}
+	out := make([]byte, 0, hdr.packetEnd)
+	out = append(out, hdr.aad...) // unprotected first byte + header body + PN
+	out = append(out, ciphertext...)
 
-	// Compose the datagram: unprotected header + new ciphertext + coalesced tail.
-	out := make([]byte, 0, len(p))
-	out = append(out, hdr.aad...) // p[:extHdrLen], unprotected first byte + PN
-	out = append(out, newCiphertext...)
-	out = append(out, p[hdr.packetEnd:]...)
-
-	// Re-apply header protection with a fresh sample from the NEW ciphertext.
+	// Apply header protection with a sample from the ciphertext.
 	block, err := aes.NewCipher(hdr.hp)
 	if err != nil {
 		return nil, false
@@ -137,7 +152,7 @@ func Transform(p []byte, opts Options) ([][]byte, bool) {
 	for i := 0; i < hdr.pnLen; i++ {
 		out[hdr.pnOffset+i] ^= mask[1+i]
 	}
-	return [][]byte{out}, true
+	return out, true
 }
 
 // appendVarint encodes v as a minimal-width QUIC varint and appends it to b.
@@ -452,9 +467,9 @@ func locateSNIHost(ch []byte) (start, end int, ok bool) {
 	if len(ch) < 4 || ch[0] != 0x01 { // handshake type client_hello
 		return 0, 0, false
 	}
-	p := 4              // skip handshake type(1) + length(3)
-	p += 2 + 32         // client_version(2) + random(32)
-	if p+1 > len(ch) {  // session_id length
+	p := 4             // skip handshake type(1) + length(3)
+	p += 2 + 32        // client_version(2) + random(32)
+	if p+1 > len(ch) { // session_id length
 		return 0, 0, false
 	}
 	p += 1 + int(ch[p]) // session_id
